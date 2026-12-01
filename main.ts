@@ -52,8 +52,46 @@ let emaFast = 0;
 let emaSlow = 0;
 let lastSellSeq = -1_000_000;
 
+// Reject a batch whose bars are malformed before the strategy runs: every
+// bar must carry a finite close. A missing or non-finite close means the
+// replay data cannot be trusted for that minute, so the whole batch is
+// skipped instead of letting one bad bar move the EMAs.
+function batchIsValid(batch: Batch): boolean {
+  if (!Array.isArray(batch.bars)) return false;
+  for (const b of batch.bars) {
+    if (b === null || typeof b !== "object") return false;
+    const c = Number((b as { c?: unknown }).c);
+    if (!Number.isFinite(c)) return false;
+  }
+  return true;
+}
+
+// A reply must never emit more than one order, and a buy must never size
+// above the cash actually available (a sell never above the quantity held).
+// Every order the strategy builds passes through here before it leaves.
+function guardOrders(orders: OrderInput[], state: BarsState): OrderInput[] {
+  if (orders.length === 0) return orders;
+  const order = orders[0];
+  if (order.side === "buy") {
+    const cash = state.cash;
+    if (cash <= 0n) return [];
+    if (
+      order.notional_quote_units !== undefined &&
+      order.notional_quote_units > cash
+    ) {
+      return [{ ...order, notional_quote_units: cash }];
+    }
+    return [order];
+  }
+  const held = state.positions.get(order.symbol);
+  const qty = held === undefined ? 0n : held.qty;
+  if (qty <= 0n || order.qty === undefined || order.qty > qty) return [];
+  return [order];
+}
+
 function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   if (state.warmingUp) return [];
+  if (!batchIsValid(batch)) return [];
 
   const bar = batch.bars.find((b) => b.symbol === SYMBOL);
   if (bar === undefined) return [];
@@ -77,7 +115,10 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
     // Holding: exit only on the slow cross back.
     if (emaFast < emaSlow) {
       lastSellSeq = state.seq;
-      return [{ side: "sell", symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+      return guardOrders(
+        [{ side: "sell", symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS }],
+        state,
+      );
     }
     return [];
   }
@@ -90,7 +131,10 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
 
   const cash = state.cash;
   if (cash <= 0n) return [];
-  return [{ side: "buy", symbol: SYMBOL, notional_quote_units: cash, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+  return guardOrders(
+    [{ side: "buy", symbol: SYMBOL, notional_quote_units: cash, max_slippage_bps: MAX_SLIPPAGE_BPS }],
+    state,
+  );
 }
 
 await runBars({ onBatch });
